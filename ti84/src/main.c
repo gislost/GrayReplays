@@ -12,6 +12,7 @@
 #include <fileioc.h>
 #include <ti/getcsc.h>
 #include <keypadc.h>
+#include <ti/screen.h>
 
 /* ------------------------------------------------------------------ colors */
 enum { C_BG = 0, C_GRID, C_TEXT, C_UP, C_DN, C_DIM, C_BLUE, C_YEL, C_WHITE, C_BAR, C_ORG, C_DAY, C_SEL, C_BLACK, C_BOXF, C_OTEF, C_FVGU, C_FVGD };
@@ -276,8 +277,20 @@ static trade_t tr[MAXTR];
 #define pos st.pos
 
 static const uint8_t TFMIN[4] = { 1, 5, 15, 60 };
-static const char *TFNAME[4] = { "1m", "5m", "15m", "1h" };
-static const uint8_t CELL[5] = { 3, 5, 7, 9, 13 };
+static uint16_t tfm = 1; /* timeframe in minutes (1..1440) */
+static void fmt_tf(char *o)
+{
+    if (tfm >= 1440 && tfm % 1440 == 0) sprintf(o, "%uD", tfm / 1440);
+    else if (tfm >= 60 && tfm % 60 == 0) sprintf(o, "%uh", tfm / 60);
+    else sprintf(o, "%um", tfm);
+}
+#define NZOOM 7
+static const uint8_t CELL[NZOOM] = { 1, 2, 3, 5, 7, 9, 13 };
+#define BW(c) ((c) > 2 ? (c) - 2 : 1)
+/* price-axis scale (percent of auto range), index 4 = auto */
+#define NVSC 9
+static const uint16_t VSC[NVSC] = { 30, 45, 60, 80, 100, 130, 170, 230, 320 };
+static uint8_t vsc = 4;
 static const uint16_t SPDMS[5] = { 700, 300, 120, 40, 0 };
 static const uint8_t SPDN[5] = { 1, 1, 1, 1, 4 };
 static const int16_t TVC[2][2] = { { 500, 50 }, { 1250, 125 } }; /* cents per tick [sym][micro] */
@@ -392,24 +405,26 @@ static bool step1(void)
     return true;
 }
 
+static uint32_t bkt(uint24_t i) { return (lmin(i) + 360) / tfm; }
+
 static void step_bar(void)
 {
-    uint8_t P = TFMIN[st.tf];
+    uint16_t P = tfm;
     uint32_t b;
     if (!step1() || P == 1) return;
-    b = umin(st.cur) / P;
-    while (st.cur + 1 < N && umin(st.cur + 1) / P == b) step1();
+    b = bkt(st.cur);
+    while (st.cur + 1 < N && bkt(st.cur + 1) == b) step1();
 }
 
 static void step_back(void)
 {
-    uint8_t P = TFMIN[st.tf];
+    uint16_t P = tfm;
     uint32_t b;
     uint24_t i = st.cur;
     if (pos.on) { say("Close the trade to step back"); return; }
     if (P > 1) {
-        b = umin(i) / P;
-        while (i > 0 && umin(i - 1) / P == b) i--;
+        b = bkt(i);
+        while (i > 0 && bkt(i - 1) == b) i--;
     }
     if (i == 0) { say("Start of data pack"); return; }
     st.cur = i - 1;
@@ -444,15 +459,20 @@ static void jump_to(int T, const char *name)
 /* ------------------------------------------------------------------ chart */
 #define CHW 252
 #define AXX 254
-#define MAXB 90
+#define MAXB 252
 typedef struct { uint24_t i0, i1; } span_t;
 static span_t sp[MAXB];
-static candle_t bar[MAXB];
+static candle_t barc[2][MAXB];
+static candle_t *bar = barc[0];
+/* cache: spans/bars only rebuilt when the replay position or timeframe/zoom changes */
+static uint24_t c_cur;
+static uint16_t c_tf;
+static uint8_t c_zoom, c_ok;
 static uint8_t nb;
 
 static void build_spans(void)
 {
-    uint8_t P = TFMIN[st.tf];
+    uint16_t P = tfm;
     uint8_t want = (uint8_t)(CHW / CELL[st.zoom]);
     uint8_t k = 0, j;
     int32_t i = (int32_t)st.cur;
@@ -460,8 +480,8 @@ static void build_spans(void)
     while (k < want && i >= 0) {
         uint24_t e = (uint24_t)i, s = e;
         if (P > 1) {
-            uint32_t b = umin(e) / P;
-            while (s > 0 && umin(s - 1) / P == b) s--;
+            uint32_t b = bkt(e);
+            while (s > 0 && bkt(s - 1) == b) s--;
         }
         sp[k].i0 = s; sp[k].i1 = e;
         k++;
@@ -474,6 +494,9 @@ static void build_spans(void)
 static void agg(uint8_t s)
 {
     uint8_t j;
+    bar = barc[s];
+    if (c_ok & (1 << s)) return;
+    c_ok |= (uint8_t)(1 << s);
     for (j = 0; j < nb; j++) {
         candle_t k, *b = &bar[j];
         uint24_t i;
@@ -496,6 +519,7 @@ static int Y(int p)
 static void dashed(int y, uint8_t col)
 {
     int x;
+    if (y <= py0 || y >= py0 + ph) return;
     gfx_SetColor(col);
     for (x = 0; x < CHW; x += 6) gfx_HorizLine_NoClip(x, y, 3);
 }
@@ -544,7 +568,7 @@ static int xof(uint24_t i, uint8_t cell)
     int j = jof(i);
     if (j < 0) return -4;
     if (j >= nb) j = nb - 1;
-    return j * cell + 1 + (cell - 2) / 2;
+    return j * cell + 1 + BW(cell) / 2;
 }
 
 static void hdash(int x0, int y, uint8_t step)
@@ -567,7 +591,7 @@ static void draw_marks(uint8_t s, uint8_t phase, uint8_t cell)
             else if (bar[j].h < bar[j - 2].l) { bull = false; top = bar[j - 2].l; bot = bar[j].h; }
             else continue;
             for (k = j + 1; k < nb; k++)
-                if (bull ? bar[k].l <= bot : bar[k].h >= top) { x1 = k * cell + 1 + cell / 2; break; }
+                if (bull ? bar[k].l <= bot : bar[k].h >= top) { x1 = k * cell + 1 + BW(cell) / 2; break; }
             gfx_SetColor(bull ? C_FVGU : C_FVGD);
             gfx_FillRectangle(x0, Y(top), x1 - x0, Y(bot) - Y(top) + 1);
         }
@@ -633,7 +657,7 @@ static const int NICE[] = { 1, 2, 5, 10, 20, 25, 50, 100, 200, 250, 500, 1000, 2
 
 static void draw_pane(uint8_t s, int y0, int h, bool mark)
 {
-    uint8_t j, cell = CELL[st.zoom], bw = cell - 2;
+    uint8_t j, cell = CELL[st.zoom], bw = BW(cell);
     int hi = -1, lo = 0x7FFFFF, step, p, pad;
     char b[16];
     bool lines = pos.on && pos.sym == s;
@@ -654,6 +678,17 @@ static void draw_pane(uint8_t s, int y0, int h, bool mark)
     }
     pad = (hi - lo) / 16 + 2;
     hi += pad; lo -= pad;
+    if (vsc != 4 && nb) {
+        /* manual price scale, centred on the last close */
+        int mid = bar[nb - 1].c;
+        int32_t half = (int32_t)(hi - lo) * VSC[vsc] / 200;
+        if (half < 4) half = 4;
+        hi = mid + (int)half; lo = mid - (int)half;
+        if (curs_on && curs_s == s) {
+            if (curs_p > hi - 2) hi = curs_p + 2;
+            if (curs_p < lo + 2) lo = curs_p - 2;
+        }
+    }
     py0 = y0; ph = h; phi = hi; plo = lo;
     sch[s] = h; schi[s] = hi; sclo[s] = lo;
 
@@ -696,10 +731,12 @@ static void draw_pane(uint8_t s, int y0, int h, bool mark)
             }
         }
         gfx_SetColor(col);
-        gfx_VertLine_NoClip(x0 + bw / 2, Y(k->h), Y(k->l) - Y(k->h) + 1);
+        gfx_SetClipRegion(0, y0 + 1, CHW, y0 + h);
+        gfx_VertLine(x0 + bw / 2, Y(k->h), Y(k->l) - Y(k->h) + 1);
         top = Y(k->c > k->o ? k->c : k->o);
         bot = Y(k->c > k->o ? k->o : k->c);
-        gfx_FillRectangle_NoClip(x0, top, bw, bot - top + 1);
+        gfx_FillRectangle(x0, top, bw, bot - top + 1);
+        gfx_SetClipRegion(0, 0, 320, 240);
     }
 
     draw_marks(s, 1, cell);
@@ -756,7 +793,8 @@ static void draw_status(void)
 
     /* line 1: symbol / tf / time / play */
     fmt_time(b, lmin(st.cur));
-    sprintf(a, "%s %s  %s", st.view == 2 ? "NQ+ES" : SYM[st.view], TFNAME[st.tf], b);
+    fmt_tf(c);
+    sprintf(a, "%s %s  %s", st.view == 2 ? "NQ+ES" : SYM[st.view], c, b);
     text(a, 2, 2, C_WHITE);
     if (playing) sprintf(a, "PLAY %u", st.speed + 1);
     else strcpy(a, "PAUSE");
@@ -821,7 +859,10 @@ static void render(void)
     gfx_FillScreen(C_BG);
     gfx_SetColor(C_GRID);
     gfx_VertLine_NoClip(CHW + 1, 22, 194);
-    build_spans();
+    if (st.cur != c_cur || tfm != c_tf || st.zoom != c_zoom) {
+        build_spans();
+        c_cur = st.cur; c_tf = tfm; c_zoom = st.zoom; c_ok = 0;
+    }
     if (st.view == 2) {
         draw_pane(0, 22, 96, st.tsym == 0);
         gfx_SetColor(C_DAY);
@@ -855,22 +896,23 @@ static void panel(int x, int y, int w, int h, const char *title)
 
 static void jump_menu(void)
 {
-    static const int T[6] = { 1080, 0, 120, 510, 570, 810 };
+    static const int T[7] = { 1080, 0, 120, 510, 570, 810, 1190 };
     static const char *L[6] = { "18:00 Globex open", "00:00 Midnight", "02:00 London",
                                 "08:30 NY data", "09:30 NY open", "13:30 NY PM" };
-    static const char *NM[6] = { "18:00", "00:00", "02:00", "08:30", "09:30", "13:30" };
+    static const char *NM[7] = { "18:00", "00:00", "02:00", "08:30", "09:30", "13:30", "19:50" };
     char b[32];
     uint8_t i, k;
     render(); /* fresh frame in front buffer */
     gfx_SetDrawScreen();
-    panel(60, 50, 200, 126, "Jump to next session open");
+    panel(60, 44, 200, 144, "Jump to next session open");
     for (i = 0; i < 6; i++) {
         sprintf(b, "%u  %s", i + 1, L[i]);
         text(b, 70, 66 + i * 12, C_TEXT);
     }
     text("0  Start of pack", 70, 66 + 6 * 12, C_TEXT);
     text(nnw ? "7  Next red-folder news" : "7  (no news for this pack)", 70, 66 + 7 * 12, nnw ? C_DN : C_DIM);
-    text("clear  cancel", 70, 66 + 8 * 12 + 4, C_DIM);
+    text("8  19:50 Asia killzone", 70, 66 + 8 * 12, C_TEXT);
+    text("clear  cancel", 70, 66 + 9 * 12 + 4, C_DIM);
     gfx_SetDrawBuffer();
     k = wait_key();
     switch (k) {
@@ -880,6 +922,7 @@ static void jump_menu(void)
         case sk_4: i = 3; break;
         case sk_5: i = 4; break;
         case sk_6: i = 5; break;
+        case sk_8: i = 6; break;
         case sk_0:
             if (pos.on) say("Close the trade first");
             else st.cur = 0;
@@ -1062,8 +1105,8 @@ static void help_screen(void)
         ".             step one minute",
         "enter         play / pause",
         "up / down     play speed",
-        "1 2 3 4       timeframe 1m 5m 15m 1h",
-        "+ / -         zoom in / out",
+        "15 enter      timeframe (2nd=h alpha=D)",
+        "+ - ( ) 0     zoom, price scale, auto",
         "2nd / alpha   BUY / SELL market",
         "del           close position",
         "mode          trade NQ or ES (split)",
@@ -1105,6 +1148,8 @@ static void save_session(void)
     ti_Write(&fvg_on, 1, 1, h);
     ti_Write(&ndr, 1, 1, h);
     if (ndr) ti_Write(dr, sizeof(draw_t), ndr, h);
+    ti_Write("GRTF", 4, 1, h);
+    ti_Write(&tfm, 2, 1, h);
     ti_Close(h);
 }
 
@@ -1119,6 +1164,9 @@ static bool load_session(void)
     if (!h) return false;
     if (ti_Read(&t, sizeof t, 1, h) == 1 && !memcmp(t.magic, "GRSV", 4) && t.cur < N && t.ntr <= MAXTR) {
         st = t;
+        if (st.zoom >= NZOOM) st.zoom = 3;
+        c_tf = 0;
+        tfm = TFMIN[st.tf < 4 ? st.tf : 0];
         ok = ti_Read(tr, sizeof(trade_t), st.ntr, h) == st.ntr;
         if (!ok) st.ntr = 0;
         else {
@@ -1127,6 +1175,10 @@ static bool load_session(void)
             if (ti_Read(m, 4, 1, h) == 1 && !memcmp(m, "GRDR", 4) && ti_Read(&f, 1, 1, h) == 1 &&
                 ti_Read(&n, 1, 1, h) == 1 && n <= MAXDR && (!n || ti_Read(dr, sizeof(draw_t), n, h) == n)) {
                 fvg_on = f; ndr = n;
+                if (ti_Read(m, 4, 1, h) == 1 && !memcmp(m, "GRTF", 4)) {
+                    uint16_t v;
+                    if (ti_Read(&v, 2, 1, h) == 1 && v >= 1 && v <= 1440) tfm = v;
+                }
             }
         }
         ok = true;
@@ -1149,7 +1201,7 @@ static void defaults(void)
     uint24_t i;
     memset(&st, 0, sizeof st);
     ndr = 0; fvg_on = false;
-    st.tf = 0; st.view = 0; st.tsym = 0; st.zoom = 1; st.speed = 1; st.micro = 0;
+    st.tf = 0; st.view = 0; st.tsym = 0; st.zoom = 3; vsc = 4; c_tf = 0; tfm = 1; st.speed = 1; st.micro = 0;
     st.stopT[0] = 20 * 4; st.tgtT[0] = 40 * 4;
     st.stopT[1] = 5 * 4;  st.tgtT[1] = 10 * 4;
     st.risk = 500;
@@ -1210,14 +1262,16 @@ static bool place(uint8_t tool, uint8_t s)
         if (ar) continue;
         switch (k) {
             case sk_2nd: case sk_Alpha:
-                if (j >= 0) { agg(s); curs_p = k == sk_2nd ? bar[j].h : bar[j].l; }
+                if (j >= 0) { bar = barc[s]; curs_p = k == sk_2nd ? bar[j].h : bar[j].l; }
                 break;
-            case sk_Add: if (st.zoom < 4) st.zoom++; break;
+            case sk_Add: if (st.zoom < NZOOM - 1) st.zoom++; break;
             case sk_Sub: if (st.zoom > 0) st.zoom--; break;
-            case sk_1: st.tf = 0; break;
-            case sk_2: st.tf = 1; break;
-            case sk_3: st.tf = 2; break;
-            case sk_4: st.tf = 3; break;
+            case sk_LParen: if (vsc > 0) vsc--; break;
+            case sk_RParen: if (vsc < NVSC - 1) vsc++; break;
+            case sk_1: tfm = 1; break;
+            case sk_2: tfm = 5; break;
+            case sk_3: tfm = 15; break;
+            case sk_4: tfm = 60; break;
             case sk_Enter:
                 if (!got) {
                     d->i1 = curs_i; d->p1 = curs_p; got = 1;
@@ -1268,6 +1322,51 @@ static void draw_mode(void)
     if (place(tool, s)) { sprintf(b, "%s added (x then 6 = undo)", TOOLN[tool]); say(b); }
 }
 
+
+/* ------------------------------------------------------------------ timeframe popup (type 15, enter) */
+static int8_t digit(uint8_t k)
+{
+    switch (k) {
+        case sk_0: return 0; case sk_1: return 1; case sk_2: return 2; case sk_3: return 3; case sk_4: return 4;
+        case sk_5: return 5; case sk_6: return 6; case sk_7: return 7; case sk_8: return 8; case sk_9: return 9;
+        default: return -1;
+    }
+}
+
+static void tf_popup(uint8_t d)
+{
+    static const char *U[3] = { "min", "hour", "day" };
+    static const uint16_t MUL[3] = { 1, 60, 1440 };
+    uint16_t v = d;
+    uint8_t unit = 0, k;
+    char b[24];
+    render();
+    gfx_SetDrawScreen();
+    for (;;) {
+        int8_t g;
+        panel(70, 76, 180, 72, "Timeframe");
+        sprintf(b, "%u %s", v, U[unit]);
+        gfx_SetTextScale(2, 2);
+        text(b, 80, 94, C_YEL);
+        gfx_SetTextScale(1, 1);
+        text("enter: go   del: back", 80, 116, C_TEXT);
+        text("2nd: hours  alpha: day", 80, 128, C_DIM);
+        k = wait_key();
+        g = digit(k);
+        if (g >= 0) { if (v < 1000) v = (uint16_t)(v * 10 + g); continue; }
+        if (k == sk_Del) { v /= 10; if (!v) break; continue; }
+        if (k == sk_2nd) { unit = unit == 1 ? 0 : 1; continue; }
+        if (k == sk_Alpha) { unit = unit == 2 ? 0 : 2; continue; }
+        if (k == sk_Enter) {
+            uint32_t m = (uint32_t)v * MUL[unit];
+            if (!m || m > 1440) say("Max timeframe is 1 day");
+            else { tfm = (uint16_t)m; playing = false; }
+        }
+        break;
+    }
+    gfx_SetDrawBuffer();
+}
+
 /* ------------------------------------------------------------------ replay loop */
 static void replay(void)
 {
@@ -1306,12 +1405,11 @@ static void replay(void)
             case sk_Enter: playing = !playing; last = clock(); break;
             case sk_Up: if (st.speed < 4) st.speed++; break;
             case sk_Down: if (st.speed > 0) st.speed--; break;
-            case sk_1: st.tf = 0; break;
-            case sk_2: st.tf = 1; break;
-            case sk_3: st.tf = 2; break;
-            case sk_4: st.tf = 3; break;
-            case sk_Add: if (st.zoom < 4) st.zoom++; break;
+            case sk_Add: if (st.zoom < NZOOM - 1) st.zoom++; break;
             case sk_Sub: if (st.zoom > 0) st.zoom--; break;
+            case sk_LParen: if (vsc > 0) vsc--; break;
+            case sk_RParen: if (vsc < NVSC - 1) vsc++; break;
+            case sk_0: vsc = 4; say("Price scale: auto"); break;
             case sk_2nd: open_pos(1); break;
             case sk_Alpha: open_pos(-1); break;
             case sk_Del:
@@ -1329,8 +1427,19 @@ static void replay(void)
             case sk_Zoom: playing = false; risk_menu(); break;
             case sk_Trace: playing = false; log_screen(); break;
             case sk_Graph: playing = false; help_screen(); break;
-            case sk_Clear: save_session(); return;
-            default: dirty = false; break;
+            case sk_Clear:
+                gfx_SetDrawScreen();
+                panel(90, 100, 140, 30, "Saving...");
+                text("one sec", 126, 116, C_TEXT);
+                gfx_SetDrawBuffer();
+                save_session();
+                return;
+            default: {
+                int8_t g = digit(k);
+                if (g > 0) tf_popup((uint8_t)g);
+                else dirty = false;
+                break;
+            }
         }
     }
 }
@@ -1444,6 +1553,8 @@ int main(void)
     }
     gfx_End();
     if (any) {
+        os_ClrHome();
+        os_PutStrFull("Saving to Archive...");
         /* archive save files so a RAM reset does not lose the trade log */
         void *vat = NULL;
         char *nm;
@@ -1453,6 +1564,7 @@ int main(void)
             if (pk[m][0] == 'G' && pk[m][1] == 'S') m++;
         }
         for (i = 0; i < m; i++) { memcpy(tag, pk[i] + 2, 7); archive_save(); }
+        os_ClrHome();
     }
     return 0;
 }
