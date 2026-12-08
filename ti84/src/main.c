@@ -547,8 +547,11 @@ static bool curs_on;
 static uint8_t curs_s;
 static uint24_t curs_i;
 static int curs_p;
-static char hint[44];
-static int sch[2], schi[2], sclo[2];
+static bool curs_hide;   /* scale the chart for the cursor but don't draw it (fast-cursor base) */
+static bool ov_only;     /* draw_marks: only the cursor and the live preview */
+static char hint[48];
+static int sch[2], schi[2], sclo[2], spy0[2];
+static int frlo[2], frhi[2];   /* cursor prices that leave the price scale unchanged */
 
 static const int16_t FIBR[10] = { 1000, 790, 705, 620, 500, 0, -270, -620, -1000, -2000 };
 static const char *FIBL[10] = { "1", ".79", ".705", ".62", ".5", "0", "-.27", "-.62", "-1", "-2" };
@@ -582,7 +585,7 @@ static void draw_marks(uint8_t s, uint8_t phase, uint8_t cell)
 {
     uint8_t n, j;
     gfx_SetClipRegion(0, py0 + 1, CHW, py0 + ph);
-    if (phase == 0 && fvg_on) {
+    if (phase == 0 && fvg_on && !ov_only) {
         for (j = 2; j < nb; j++) {
             int top, bot, x0 = (j - 1) * cell + 1, x1 = CHW;
             uint8_t k;
@@ -597,7 +600,7 @@ static void draw_marks(uint8_t s, uint8_t phase, uint8_t cell)
         }
     }
     if (phase == 1) gfx_SetTextConfig(gfx_text_clip);
-    for (n = 0; n < ndr + nprev; n++) {
+    for (n = ov_only ? ndr : 0; n < ndr + nprev; n++) {
         const draw_t *d = &dr[n];
         int xa, xb, ya, yb, t;
         if (d->sym != s) continue;
@@ -641,7 +644,7 @@ static void draw_marks(uint8_t s, uint8_t phase, uint8_t cell)
             }
         }
     }
-    if (phase == 1 && curs_on && curs_s == s) {
+    if (phase == 1 && curs_on && curs_s == s && !curs_hide) {
         int x = xof(curs_i, cell), y = Y(curs_p), t;
         gfx_SetColor(C_WHITE);
         for (t = py0 + 1; t < py0 + ph; t += 3) gfx_VertLine(x, t, 1);
@@ -650,7 +653,7 @@ static void draw_marks(uint8_t s, uint8_t phase, uint8_t cell)
     }
     gfx_SetClipRegion(0, 0, 320, 240);
     gfx_SetTextConfig(gfx_text_noclip);
-    if (phase == 1 && curs_on && curs_s == s) axis_tag(curs_p, Y(curs_p), C_WHITE, C_BLACK);
+    if (phase == 1 && curs_on && curs_s == s && !curs_hide) axis_tag(curs_p, Y(curs_p), C_WHITE, C_BLACK);
 }
 
 static const int NICE[] = { 1, 2, 5, 10, 20, 25, 50, 100, 200, 250, 500, 1000, 2000, 5000 };
@@ -672,6 +675,18 @@ static void draw_pane(uint8_t s, int y0, int h, bool mark)
         if (z > hi) hi = z;
         if (a < lo) lo = a;
     }
+    {
+        /* range the cursor can move in without changing the scale */
+        int fl = lo, fh = hi;
+        if (vsc != 4 && nb) {
+            int d = hi - lo, m = bar[nb - 1].c;
+            int32_t hf = (int32_t)(d + 2 * (d / 16 + 2)) * VSC[vsc] / 200;
+            if (hf < 4) hf = 4;
+            if (m - (int)hf + 2 > fl) fl = m - (int)hf + 2;
+            if (m + (int)hf - 2 < fh) fh = m + (int)hf - 2;
+        }
+        frlo[s] = fl; frhi[s] = fh;
+    }
     if (curs_on && curs_s == s) {
         if (curs_p > hi) hi = curs_p;
         if (curs_p < lo) lo = curs_p;
@@ -690,7 +705,7 @@ static void draw_pane(uint8_t s, int y0, int h, bool mark)
         }
     }
     py0 = y0; ph = h; phi = hi; plo = lo;
-    sch[s] = h; schi[s] = hi; sclo[s] = lo;
+    sch[s] = h; schi[s] = hi; sclo[s] = lo; spy0[s] = y0;
 
     /* grid: nice step in points, at most ~5 lines */
     for (j = 0; j < sizeof NICE / sizeof NICE[0] - 1; j++)
@@ -854,7 +869,14 @@ static void draw_status(void)
     }
 }
 
+static void render_core(void);
 static void render(void)
+{
+    render_core();
+    gfx_SwapDraw();
+}
+
+static void render_core(void)
 {
     gfx_FillScreen(C_BG);
     gfx_SetColor(C_GRID);
@@ -872,7 +894,60 @@ static void render(void)
         draw_pane(st.view, 22, 194, false);
     }
     draw_status();
-    gfx_SwapDraw();
+}
+
+/* ------------------------------------------------------------------ fast cursor */
+/* The chart without the cursor stays in the back buffer; moving the cursor only
+   copies the strips it covered back to the screen and draws it again there. */
+static int ov_x, ov_y, ov_s;
+static bool ov_big, ov_have;
+
+static void blit_rows(int y0, int y1)
+{
+    if (y0 < 0) y0 = 0;
+    if (y1 > 239) y1 = 239;
+    if (y1 >= y0) gfx_BlitRectangle(gfx_buffer, 0, (uint8_t)y0, 320, y1 - y0 + 1);
+}
+
+static void render_base(void)
+{
+    uint8_t np = nprev;
+    curs_hide = true; nprev = 0;
+    render_core();
+    curs_hide = false; nprev = np;
+    gfx_BlitBuffer();
+    ov_have = false;
+}
+
+static void draw_overlay(uint8_t s)
+{
+    uint8_t cell = CELL[st.zoom];
+    int x, y, x0, x1, t;
+    gfx_SetDrawScreen();
+    /* erase the last cursor / preview */
+    if (ov_have) {
+        int top = spy0[ov_s], bot = spy0[ov_s] + sch[ov_s];
+        if (ov_big) blit_rows(top, bot);
+        else {
+            x0 = ov_x - 2; x1 = ov_x + 2;
+            if (x0 < 0) x0 = 0;
+            if (x1 > CHW) x1 = CHW;
+            if (x1 >= x0) gfx_BlitRectangle(gfx_buffer, x0, (uint8_t)top, x1 - x0 + 1, bot - top + 1);
+            t = ov_y < top + 4 ? top + 4 : ov_y > bot - 6 ? bot - 6 : ov_y;
+            blit_rows(t - 5, t + 5);
+            blit_rows(ov_y - 3, ov_y + 3);
+        }
+    }
+    py0 = spy0[s]; ph = sch[s]; phi = schi[s]; plo = sclo[s];
+    ov_only = true;
+    draw_marks(s, 1, cell);
+    ov_only = false;
+    x = xof(curs_i, cell); y = Y(curs_p);
+    ov_x = x; ov_y = y; ov_s = s; ov_big = nprev != 0; ov_have = true;
+    gfx_SetColor(C_BAR);
+    gfx_FillRectangle_NoClip(0, 11, 320, 10);
+    text(hint, 2, 12, C_YEL);
+    gfx_SetDrawBuffer();
 }
 
 /* ------------------------------------------------------------------ dialogs */
@@ -1117,6 +1192,7 @@ static void help_screen(void)
         "clear         save and exit",
         "window 7      next red-folder news",
         "x (times)     DRAW box OTE level FVG",
+        "x,T,0,n       CURSOR on/off (see prices)",
         "Stop is checked before target on",
         "every 1m candle. Fill = bar close.",
     };
@@ -1124,7 +1200,7 @@ static void help_screen(void)
     gfx_SetDrawScreen();
     gfx_FillScreen(C_BG);
     text("GrayReplays - keys", 2, 2, C_YEL);
-    for (i = 0; i < sizeof H / sizeof H[0]; i++) text(H[i], 2, 16 + i * 12, C_TEXT);
+    for (i = 0; i < sizeof H / sizeof H[0]; i++) text(H[i], 2, 14 + i * 11, C_TEXT);
     text("any key: back", 2, 230, C_DIM);
     gfx_SetDrawBuffer();
     wait_key();
@@ -1221,32 +1297,59 @@ static void news_say(void)
 /* ------------------------------------------------------------------ draw mode */
 static const char *TOOLN[5] = { "", "Box", "OTE", "Level", "Trend" };
 
-/* move a cursor over the bars and drop 1 or 2 points; true if a drawing was added */
+/* hint line for the cursor-only mode: the bar under the cursor */
+static void inspect_hint(uint8_t s, int j)
+{
+    char t[20], h[12], l[12], c[12];
+    candle_t *x;
+    if (j < 0 || j >= nb) { strcpy(hint, "Cursor: arrows  clear=exit"); return; }
+    x = &barc[s][j];
+    fmt_time(t, lmin(sp[j].i0));
+    fmt_price(h, x->h); fmt_price(l, x->l); fmt_price(c, x->c);
+    sprintf(hint, "%s H%s L%s C%s", t + 10, h, l, c);
+}
+
+/* move a cursor over the bars and drop 1 or 2 points; true if a drawing was added.
+   tool 0 = plain cursor (look at bars and prices, nothing is drawn). */
 static bool place(uint8_t tool, uint8_t s)
 {
     uint8_t pts = tool == D_LVL ? 1 : 2, got = 0, held = 0, k;
-    clock_t t0 = 0;
+    clock_t t0 = 0, t1 = 0;
     draw_t *d = &dr[ndr];
     candle_t c;
-    bool ok = false;
+    bool ok = false, base = false, base_in = false;
     rd_candle(s, st.cur, &c);
     curs_on = true; curs_s = s; curs_i = st.cur; curs_p = c.c;
     d->type = tool; d->sym = s;
     for (;;) {
         uint8_t ar;
         int j;
+        bool in;
         if (got) { d->i2 = curs_i; d->p2 = curs_p; nprev = 1; }
-        sprintf(hint, "%s pt%u: arrows 2nd=hi alpha=lo enter", TOOLN[tool], got + 1);
-        render();
-        /* wait for a key; arrows auto-repeat while held */
+        if (tool) sprintf(hint, "%s pt%u: arrows 2nd=hi alpha=lo enter", TOOLN[tool], got + 1);
+        /* redraw the whole chart only when the price scale has to change */
+        in = curs_p >= frlo[s] && curs_p <= frhi[s];
+        if (!base || !base_in || !in) {
+            render_base();
+            base = true;
+            base_in = curs_p >= frlo[s] && curs_p <= frhi[s];
+        }
+        if (!tool) {
+            j = jof(curs_i);
+            inspect_hint(s, j >= nb ? nb - 1 : j);
+        }
+        draw_overlay(s);
+        /* wait for a key; arrows repeat ~30x a second while held */
         for (;;) {
+            clock_t now;
             kb_Scan();
             ar = kb_Data[7] & (kb_Up | kb_Down | kb_Left | kb_Right);
             k = os_GetCSC();
             if (k == sk_Up || k == sk_Down || k == sk_Left || k == sk_Right) k = 0;
+            now = clock();
             if (ar) {
-                if (ar != held) { held = ar; t0 = clock(); break; }
-                if ((clock_t)(clock() - t0) > CLOCKS_PER_SEC * 3 / 10) break;
+                if (ar != held) { held = ar; t0 = t1 = now; break; }
+                if ((clock_t)(now - t0) > CLOCKS_PER_SEC / 4 && (clock_t)(now - t1) >= CLOCKS_PER_SEC / 30) { t1 = now; break; }
             } else held = 0;
             if (k) { ar = 0; break; }
         }
@@ -1255,30 +1358,41 @@ static bool place(uint8_t tool, uint8_t s)
         if (ar & (kb_Up | kb_Down)) {
             int stp = (schi[s] - sclo[s]) * 2 / (sch[s] ? sch[s] : 1);
             if (stp < 1) stp = 1;
+            if ((clock_t)(clock() - t0) > CLOCKS_PER_SEC * 6 / 5) stp *= 3;   /* held: go faster */
             curs_p += (ar & kb_Up) ? stp : -stp;
         }
         if ((ar & kb_Left) && j > 0) curs_i = sp[j - 1].i0;
         if ((ar & kb_Right) && j + 1 < nb) curs_i = sp[j + 1].i0;
         if (ar) continue;
+        base = false;   /* any other key: redraw everything next time */
         switch (k) {
             case sk_2nd: case sk_Alpha:
-                if (j >= 0) { bar = barc[s]; curs_p = k == sk_2nd ? bar[j].h : bar[j].l; }
+                if (j >= 0) curs_p = k == sk_2nd ? barc[s][j].h : barc[s][j].l;
                 break;
             case sk_Add: if (st.zoom < NZOOM - 1) st.zoom++; break;
             case sk_Sub: if (st.zoom > 0) st.zoom--; break;
             case sk_LParen: if (vsc > 0) vsc--; break;
             case sk_RParen: if (vsc < NVSC - 1) vsc++; break;
+            case sk_0: vsc = 4; break;
             case sk_1: tfm = 1; break;
             case sk_2: tfm = 5; break;
             case sk_3: tfm = 15; break;
             case sk_4: tfm = 60; break;
+            case sk_Mode:
+                /* split view: hop the cursor to the other chart */
+                if (!tool && st.view == 2) {
+                    s ^= 1; curs_s = s; d->sym = s;
+                    rd_candle(s, curs_i, &c); curs_p = c.c;
+                }
+                break;
             case sk_Enter:
+                if (!tool) break;
                 if (!got) {
                     d->i1 = curs_i; d->p1 = curs_p; got = 1;
                     if (pts == 1) { d->i2 = curs_i; d->p2 = curs_p; ok = true; }
                 } else ok = true;
                 break;
-            case sk_Clear: case sk_Mul: goto out;
+            case sk_Clear: case sk_Mul: case sk_GraphVar: goto out;
             default: break;
         }
         if (ok) { ndr++; break; }
@@ -1424,6 +1538,7 @@ static void replay(void)
                 break;
             case sk_Window: jump_menu(); break;
             case sk_Mul: draw_mode(); break;
+            case sk_GraphVar: playing = false; place(0, st.view == 2 ? st.tsym : st.view); break;
             case sk_Zoom: playing = false; risk_menu(); break;
             case sk_Trace: playing = false; log_screen(); break;
             case sk_Graph: playing = false; help_screen(); break;

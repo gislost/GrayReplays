@@ -143,6 +143,15 @@ function loadSymbol(d) {
     }
     s.t[i] = t; s.tl[i] = t + nyOffset(t);
   }
+  // Holes in the data during regular hours (9:30-16:00 NY): minutes the source is missing,
+  // so the next candle can open far from the last close. They are marked on the chart.
+  s.gaps = [];
+  for (let i = 1; i < n; i++) {
+    const dt = s.t[i] - s.t[i - 1];
+    if (dt < 120 || dt > 1800) continue;
+    const mod = (((s.tl[i] % 86400) + 86400) % 86400) / 60;
+    if (mod > 570 && mod < 960) s.gaps.push(s.tl[i], dt / 60 - 1);
+  }
   return s;
 }
 
@@ -548,8 +557,18 @@ function advancePane(pane, newCur) {
   pane.candles.update(candleAt(s, A, newK, newCur));
   pane.kz.update(kzPoint(A.time[newK], st.tf));
   const dayChanged = getAgg(s, 1440).idxOf[newCur] !== getAgg(s, 1440).idxOf[pane.cur];
+  const gapPassed = nextGap(s, s.tl[pane.cur]) <= s.tl[newCur];
   pane.k = newK; pane.cur = newCur;
   updateLevels(pane, dayChanged);
+  if (gapPassed) updateMarkers(pane);
+}
+
+// Time of the first data hole after tl (Infinity if none)
+function nextGap(s, tl) {
+  const G = s.gaps;
+  let lo = 0, hi = G.length / 2;
+  while (lo < hi) { const mid = (lo + hi) >> 1; if (G[mid * 2] <= tl) lo = mid + 1; else hi = mid; }
+  return lo * 2 < G.length ? G[lo * 2] : Infinity;
 }
 
 function renderAll() {
@@ -782,6 +801,14 @@ function updateMarkers(pane) {
       ? { position: 'belowBar', color: COLORS.entry, shape: 'arrowUp', text: 'Buy' }
       : { position: 'aboveBar', color: COLORS.entry, shape: 'arrowDown', text: 'Sell' });
     add(t.exitTl, { position: t.side === 1 ? 'aboveBar' : 'belowBar', color: t.usd >= 0 ? COLORS.up : COLORS.down, shape: 'circle', text: fmtUsd(t.usd) });
+  }
+  const G = S[sym] && S[sym].gaps;
+  if (G) {
+    let lo = 0, hi = G.length / 2;
+    while (lo < hi) { const mid = (lo + hi) >> 1; if (G[mid * 2] < first - 86400) lo = mid + 1; else hi = mid; }
+    for (let j = lo * 2; j < G.length && G[j] <= last + 86400; j += 2) {
+      add(G[j], { position: 'aboveBar', color: '#9598a1', shape: 'square', size: 0.5, text: `${G[j + 1]}m missing` });
+    }
   }
   const pos = st.positions[sym];
   if (pos) add(pos.entryTl, pos.side === 1
